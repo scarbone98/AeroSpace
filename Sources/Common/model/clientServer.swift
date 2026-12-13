@@ -2,6 +2,26 @@ import Foundation
 
 public let SOCKET_PROTOCOL_VERSION: UInt32 = 1
 
+package struct SocketVersionMismatch: LocalizedError {
+    let serverVersion: UInt32
+
+    package var errorDescription: String? {
+        """
+        Client SOCKET_PROTOCOL_VERSION: \(SOCKET_PROTOCOL_VERSION)
+        Server SOCKET_PROTOCOL_VERSION: \(serverVersion)
+
+        The client and server versions are incompatible. (Potential fix: restart AeroSpace)
+        """
+    }
+}
+
+func encodeSocketMessage(_ msg: Codable, _ encoder: JSONEncoder) throws -> Data {
+    let payload = try encoder.encode(msg)
+    var data = withUnsafeBytes(of: UInt32(payload.count)) { unsafe Data($0) }
+    data.append(payload)
+    return data
+}
+
 public struct ServerAnswer: Codable, Sendable {
     public let exitCode: Int32
     public let stdout: String

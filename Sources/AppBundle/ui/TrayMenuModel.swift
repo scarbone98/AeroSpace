@@ -26,24 +26,18 @@ enum AxPermissionStatus: Equatable {
 @MainActor func updateTrayText() {
     let sortedMonitors = globalSortedMonitorInfos
     let focus = globalFocus
-    TrayMenuModel.shared.trayText = (activeMode?.takeIf { $0 != mainModeId }?.first.map { "(\($0.uppercased())) " } ?? "") +
-        sortedMonitors
-        .lazy
-        .map {
-            let hasFullscreenWindows = $0.visibleWorkspace.allLeafWindowsRecursive.contains { $0.isFullscreen }
-            let visibleWorkspaceName = hasFullscreenWindows ? "[\($0.visibleWorkspace.name)]" : $0.visibleWorkspace.name
-            return ($0.visibleWorkspace == focus.workspace && sortedMonitors.count > 1 ? "*" : "") + visibleWorkspaceName
-        }
-        .joined(separator: " │ ")
-    TrayMenuModel.shared.workspaces = Workspace.all.map {
-        let apps = $0.allLeafWindowsRecursive.map { $0.app.name?.takeIf { !$0.isEmpty } }.filterNotNil().toSet()
+    let model = TrayMenuModel.shared
+    let visibleWorkspaces = sortedMonitors.map(\.visibleWorkspace)
+    let workspaces = Workspace.all.map {
+        let windows = $0.allLeafWindowsRecursive
+        let apps = windows.compactMap { $0.app.name?.takeIf { !$0.isEmpty } }.toSet()
         let dash = " - "
         let suffix = switch true {
             case !apps.isEmpty: dash + apps.sorted().joinTruncating(separator: ", ", length: 25)
             case $0.isVisible: dash + $0.workspaceMonitorInfo.name
             default: ""
         }
-        let hasFullscreenWindows = $0.allLeafWindowsRecursive.contains { $0.isFullscreen }
+        let hasFullscreenWindows = windows.contains { $0.isFullscreen }
         return WorkspaceViewModel(
             name: $0.name,
             suffix: suffix,
@@ -53,22 +47,29 @@ enum AxPermissionStatus: Equatable {
             hasFullscreenWindows: hasFullscreenWindows,
         )
     }
-    var items = sortedMonitors.map {
-        let hasFullscreenWindows = $0.visibleWorkspace.allLeafWindowsRecursive.contains { $0.isFullscreen }
-        return TrayItem(
+    let fullscreen = Set(workspaces.lazy.filter(\.hasFullscreenWindows).map(\.name))
+    var items = visibleWorkspaces.map {
+        TrayItem(
             type: .workspace,
-            name: $0.visibleWorkspace.name,
-            isActive: $0.visibleWorkspace == focus.workspace,
-            hasFullscreenWindows: hasFullscreenWindows,
+            name: $0.name,
+            isActive: $0 == focus.workspace,
+            hasFullscreenWindows: fullscreen.contains($0.name),
         )
     }
+    let workspaceText = items.map {
+        let name = $0.hasFullscreenWindows ? "[\($0.name)]" : $0.name
+        return ($0.isActive && sortedMonitors.count > 1 ? "*" : "") + name
+    }.joined(separator: " │ ")
     let mode = activeMode?.takeIf { $0 != mainModeId }?.first.map {
         TrayItem(type: .mode, name: $0.uppercased(), isActive: true, hasFullscreenWindows: false)
     }
     if let mode {
         items.insert(mode, at: 0)
     }
-    TrayMenuModel.shared.trayItems = items
+    let trayText = (mode.map { "(\($0.name)) " } ?? "") + workspaceText
+    if model.trayText != trayText { model.trayText = trayText }
+    if model.workspaces != workspaces { model.workspaces = workspaces }
+    if model.trayItems != items { model.trayItems = items }
 }
 
 struct WorkspaceViewModel: Hashable {

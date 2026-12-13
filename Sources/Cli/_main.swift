@@ -1,7 +1,6 @@
 import Common
 import Darwin
 import Foundation
-import Network
 
 let usage =
     """
@@ -13,7 +12,7 @@ let usage =
 
 @main
 struct Main {
-    static func main() async {
+    static func main() {
         unsafe _isUnitTest = false
         let args = CommandLine.arguments.slice(1...) ?? []
 
@@ -25,17 +24,16 @@ struct Main {
         }
 
         if args.first == "--version" || args.first == "-v" {
-            let connection = NWConnection(to: NWEndpoint.unix(path: socketPath), using: .tcp)
             let serverVersionAndHash: String?
-            switch await connection.initConnection().error {
-                case nil:
-                    let ans = await run(connection, [], stdin: "", windowId: nil, workspace: nil, failExitCode: EXIT_CODE_TWO)
-                    serverVersionAndHash = ans.serverVersionAndHash
-                case .nwError(let e):
-                    eprint(e.localizedDescription)
-                    serverVersionAndHash = nil
-                case .customError(let msg):
-                    exit(EXIT_CODE_TWO, err: msg)
+            do {
+                let connection = try BlockingSocketClient(path: socketPath)
+                let ans = run(connection, [], stdin: "", windowId: nil, workspace: nil, failExitCode: EXIT_CODE_TWO)
+                serverVersionAndHash = ans.serverVersionAndHash
+            } catch let error as SocketVersionMismatch {
+                exit(EXIT_CODE_TWO, err: error.localizedDescription)
+            } catch {
+                eprint(error.localizedDescription)
+                serverVersionAndHash = nil
             }
             print(
                 """
@@ -68,14 +66,13 @@ struct Main {
 
         let failExitCode = parsedArgs.failExitCode
 
-        let connection = NWConnection(to: NWEndpoint.unix(path: socketPath), using: .tcp)
-
-        switch await connection.initConnection().error {
-            case nil: break
-            case .customError(let msg):
-                exit(failExitCode, err: msg)
-            case .nwError(let e):
-                exit(failExitCode, err: "Can't connect to AeroSpace server. Is AeroSpace.app running?\n\(e.localizedDescription)")
+        let connection: BlockingSocketClient
+        do {
+            connection = try BlockingSocketClient(path: socketPath)
+        } catch let error as SocketVersionMismatch {
+            exit(failExitCode, err: error.localizedDescription)
+        } catch {
+            exit(failExitCode, err: "Can't connect to AeroSpace server. Is AeroSpace.app running?\n\(error.localizedDescription)")
         }
 
         var stdin = ""
@@ -109,13 +106,7 @@ struct Main {
         let windowId = ProcessInfo.processInfo.environment[AEROSPACE_WINDOW_ID].flatMap(UInt64.init).map(OpaqueWindowId.init)
         let workspace = ProcessInfo.processInfo.environment[AEROSPACE_WORKSPACE]
 
-        // Handle subscribe command specially
-        if parsedArgs is SubscribeCmdArgs {
-            await runSubscribe(connection, args, windowId: windowId, workspace: workspace, failExitCode: parsedArgs.failExitCode)
-            exit(EXIT_CODE_ZERO) // Should not reach here
-        }
-
-        let ans = await run(connection, args, stdin: stdin, windowId: windowId, workspace: workspace, failExitCode: failExitCode)
+        let ans = run(connection, args, stdin: stdin, windowId: windowId, workspace: workspace, failExitCode: failExitCode)
 
         if !ans.stdout.isEmpty { print(ans.stdout) }
         if !ans.stderr.isEmpty { eprint(ans.stderr) }
@@ -135,35 +126,25 @@ struct Main {
     }
 }
 
-func runSubscribe(_ connection: NWConnection, _ args: StrArrSlice, windowId: OpaqueWindowId?, workspace: String?, failExitCode: Int32) async {
-    if let e = await connection.writeAtomic(ClientRequest(args: args.toArray(), stdin: "", windowId: windowId, workspace: workspace)).error {
-        exit(failExitCode, err: "Failed to write to server socket: \(e)")
+func run(_ connection: BlockingSocketClient, _ args: StrArrSlice, stdin: String, windowId: OpaqueWindowId?, workspace: String?, failExitCode: Int32) -> ServerAnswer {
+    do {
+        try connection.write(ClientRequest(args: args.toArray(), stdin: stdin, windowId: windowId, workspace: workspace))
+    } catch {
+        exit(failExitCode, err: "Failed to write to server socket: \(error)")
     }
-
-    while true {
-        switch await connection.readNonAtomic() {
-            case .success(let data):
-                if let str = String(data: data, encoding: .utf8) {
-                    print(str)
-                    unsafe fflush(stdout)
-                } else {
+    do {
+        if args.first == "subscribe" {
+            while true {
+                guard let str = String(data: try connection.readMessage(), encoding: .utf8) else {
                     exit(failExitCode, err: "Can't convert bytes to utf8 String")
                 }
-            case .failure(let e):
-                exit(failExitCode, err: "runSubscribe error: \(e)")
+                print(str)
+                unsafe fflush(stdout)
+            }
         }
-    }
-}
-
-func run(_ connection: NWConnection, _ args: StrArrSlice, stdin: String, windowId: OpaqueWindowId?, workspace: String?, failExitCode: Int32) async -> ServerAnswer {
-    if let e = await connection.writeAtomic(ClientRequest(args: args.toArray(), stdin: stdin, windowId: windowId, workspace: workspace)).error {
-        exit(failExitCode, err: "Failed to write to server socket: \(e)")
-    }
-
-    switch await connection.readNonAtomic() {
-        case .success(let answer):
-            return (try? JSONDecoder().decode(ServerAnswer.self, from: answer)) ?? exitT(EXIT_CODE_TWO, err: "Failed to parse server response: \(String(data: answer, encoding: .utf8).prettyDescription)")
-        case .failure(let error):
-            exit(failExitCode, err: "Failed to read from server socket: \(error)")
+        let answer = try connection.readMessage()
+        return (try? JSONDecoder().decode(ServerAnswer.self, from: answer)) ?? exitT(EXIT_CODE_TWO, err: "Failed to parse server response: \(String(data: answer, encoding: .utf8).prettyDescription)")
+    } catch {
+        exit(failExitCode, err: "Failed to read from server socket: \(error)")
     }
 }

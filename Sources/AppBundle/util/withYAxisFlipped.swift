@@ -1,8 +1,8 @@
 import Foundation
 
 extension CGRect {
-    var withYAxisFlipped: Rect {
-        let mainMonitorHeight: CGFloat = mainMonitorInfo.height
+    /// Convert AppKit's bottom-left origin to AX's top-left origin on the main screen.
+    func withYAxisFlipped(mainMonitorHeight: CGFloat) -> Rect {
         let rect = toRect()
         return rect.with(\.topLeftY, mainMonitorHeight - rect.topLeftY)
     }

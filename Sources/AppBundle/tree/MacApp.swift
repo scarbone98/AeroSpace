@@ -373,30 +373,31 @@ final class MacApp: AbstractApp {
                     case .fail: axWindows = []
                     case .timeout: return .timeout
                 }
-                var aliveOrInvisible: [UInt32: AxWindow] = windows.threadGuarded.filter { !bgTabsScheduledForPrune.contains($0.key) }
-                // Second line of defence against lock screen. See the first line of defence: closedWindowsCache
-                // Second and third lines of defence are technically needed only to avoid potential flickering
-                if frontmostAppBundleId != lockScreenAppBundleId {
-                    aliveOrInvisible = try aliveOrInvisible.filter {
-                        try job.checkCancellation()
-                        return switch $0.value.ax.containingNativeWindowId() {
-                            case .succ, .timeout: true
-                            case .fail: false
-                        }
+                // windowsAttr already resolved each listed element's native ID. Only probe
+                // cached elements missing from that list (other Spaces), or a reused ID.
+                var listed: [UInt32: AXUIElement] = [:]
+                for (id, element) in axWindows { listed[id] = element }
+                var aliveOrInvisible = try windows.threadGuarded.filter { id, window in
+                    try job.checkCancellation()
+                    if bgTabsScheduledForPrune.contains(id) { return false }
+                    // Keep windows through lock screen transitions (see closedWindowsCache).
+                    if frontmostAppBundleId == lockScreenAppBundleId { return true }
+                    if let element = listed[id], CFEqual(element, window.ax) { return true }
+                    return switch window.ax.containingNativeWindowId() {
+                        case .succ, .timeout: true
+                        case .fail: false
                     }
                 }
 
-                var aliveWindowIds: Set<UInt32> = []
                 for (id, window) in axWindows {
                     try job.checkCancellation()
                     try aliveOrInvisible.getOrRegisterAxWindow(windowId: id, window, nsApp, job)
-                    aliveWindowIds.insert(id)
                 }
 
                 windows.threadGuarded = aliveOrInvisible
                 return .succ((
-                    aliveOrInvisible.keys.associate(with: { it in !experimentalNativeTabs || aliveWindowIds.contains(it) ? .alive : .invisible }),
-                    aliveOrInvisible.mapValues(\.fingerprint),
+                    aliveOrInvisible.keys.associate(with: { it in !experimentalNativeTabs || listed[it] != nil ? .alive : .invisible }),
+                    experimentalNativeTabs ? aliveOrInvisible.mapValues(\.fingerprint) : [:],
                 ))
             }
         guard case .succ((var aliveOrInvisible, let fingerprints)) = refreshed else { return .timeout }

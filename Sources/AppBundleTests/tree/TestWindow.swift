@@ -4,6 +4,8 @@ import Common
 
 final class TestWindow: Window, CustomStringConvertible {
     private var _rect: Rect?
+    private(set) var frameReadCount = 0
+    private(set) var frameWrites: [(Point?, CGSize?)] = []
     var isMacosFullscreenForTest = false
 
     @MainActor
@@ -35,7 +37,12 @@ final class TestWindow: Window, CustomStringConvertible {
     override func getTitle(_ cm: CancellationMode) async throws -> String { description }
 
     @MainActor override func getAxRect(_ cm: CancellationMode) async throws -> Rect? { // todo change to not Optional
-        _rect
+        frameReadCount += 1
+        return _rect
+    }
+
+    override func setAxFrame(_ topLeft: Point?, _ size: CGSize?) {
+        frameWrites.append((topLeft, size))
     }
 
     @MainActor override func getAxSize(_ cm: CancellationMode) async throws -> CGSize? {

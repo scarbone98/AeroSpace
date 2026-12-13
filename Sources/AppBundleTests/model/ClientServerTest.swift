@@ -112,3 +112,51 @@ struct ClientServerTest {
         }
     }
 }
+
+@Suite
+struct BlockingSocketClientTest {
+    private func socketPair() throws -> (FileHandle, FileHandle) {
+        var fds: [Int32] = [-1, -1]
+        guard unsafe socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw POSIXError(.EIO) }
+        return (FileHandle(fileDescriptor: fds[0], closeOnDealloc: true), FileHandle(fileDescriptor: fds[1], closeOnDealloc: true))
+    }
+
+    private func bytes(_ value: UInt32) -> Data {
+        withUnsafeBytes(of: value) { unsafe Data($0) }
+    }
+
+    @Test func testHandshakeRequestAndStream() throws {
+        let (client, peer) = try socketPair()
+        try peer.write(contentsOf: bytes(SOCKET_PROTOCOL_VERSION))
+        let connection = try BlockingSocketClient(handle: client)
+        let request = ClientRequest(args: ["echo", "--", "✓"], stdin: "input", windowId: 42, workspace: nil)
+        try connection.write(request)
+        let payload = try JSONEncoder().encode(request)
+        #expect(try peer.read(upToCount: 4) == bytes(SOCKET_PROTOCOL_VERSION))
+        #expect(try peer.read(upToCount: 4) == bytes(UInt32(payload.count)))
+        assertSucc(ClientRequest.decodeJson(try #require(try peer.read(upToCount: payload.count))), request)
+
+        try peer.write(contentsOf: bytes(3) + Data("one".utf8) + bytes(0) + bytes(3) + Data("two".utf8))
+        #expect(try connection.readMessage() == Data("one".utf8))
+        #expect(try connection.readMessage().isEmpty)
+        #expect(try connection.readMessage() == Data("two".utf8))
+    }
+
+    @Test func testTruncatedResponse() throws {
+        let (client, peer) = try socketPair()
+        try peer.write(contentsOf: bytes(SOCKET_PROTOCOL_VERSION) + bytes(8) + Data([1, 2]))
+        let connection = try BlockingSocketClient(handle: client)
+        try peer.close()
+        #expect(throws: (any Error).self) { try connection.readMessage() }
+    }
+
+    @Test func testIncompatibleVersion() throws {
+        let (client, peer) = try socketPair()
+        try peer.write(contentsOf: bytes(SOCKET_PROTOCOL_VERSION + 1))
+        #expect(throws: SocketVersionMismatch.self) { try BlockingSocketClient(handle: client) }
+    }
+
+    @Test func testOversizedUnixPath() {
+        #expect(throws: POSIXError(.ENAMETOOLONG)) { try BlockingSocketClient(path: String(repeating: "é", count: 100)) }
+    }
+}

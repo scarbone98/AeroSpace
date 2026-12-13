@@ -3,10 +3,7 @@ import Foundation
 
 extension NWConnection {
     public func writeAtomic(_ msg: Codable, _ encoder: JSONEncoder = JSONEncoder()) async -> ((), error: NWError?) {
-        let payload = Result { try encoder.encode(msg) }.getOrDie()
-        var data = withUnsafeBytes(of: UInt32(payload.count)) { pointer in unsafe Data.init(pointer) }
-        check(data.count == 4)
-        data.append(payload)
+        let data = Result { try encodeSocketMessage(msg, encoder) }.getOrDie()
         return await withCheckedContinuation { cont in
             send(content: data, completion: .contentProcessed { error in
                 cont.resume(returning: ((), error))
@@ -39,13 +36,7 @@ extension NWConnection {
 
         switch await self.readUInt32() {
             case .success(let serverVersion) where serverVersion != SOCKET_PROTOCOL_VERSION:
-                let msg = """
-                    Client SOCKET_PROTOCOL_VERSION: \(SOCKET_PROTOCOL_VERSION)
-                    Server SOCKET_PROTOCOL_VERSION: \(serverVersion)
-
-                    The client and server versions are incompatible. (Potential fix: restart AeroSpace)
-                    """
-                return ((), .customError(msg))
+                return ((), .customError(SocketVersionMismatch(serverVersion: serverVersion).localizedDescription))
             case .success:
                 return ((), nil)
             case .failure(let error):

@@ -3,13 +3,13 @@ import Common
 
 extension Workspace {
     @MainActor
-    func layoutWorkspace() async throws { // todo revisit API
+    func layoutWorkspace(isOnlyVisibleWorkspace: Bool = false) async throws { // todo revisit API
         if isEffectivelyEmpty { return }
         let rect = workspaceMonitorInfo.visibleRectPaddedByOuterGaps
         // If monitors are aligned vertically and the monitor below has smaller width, then macOS may not allow the
         // window on the upper monitor to take full width. rect.height - 1 resolves this problem
         // But I also faced this problem in monitors horizontal configuration. ¯\_(ツ)_/¯
-        try await layoutRecursive(rect.topLeftCorner, width: rect.width, height: rect.height - 1, virtual: rect, LayoutContext(self))
+        try await layoutRecursive(rect.topLeftCorner, width: rect.width, height: rect.height - 1, virtual: rect, LayoutContext(self, isOnlyVisibleWorkspace: isOnlyVisibleWorkspace))
     }
 }
 
@@ -29,9 +29,12 @@ extension TreeNode {
                 try await workspace.floatingWindowsContainer.layoutRecursive(point, width: width, height: height, virtual: virtual, context)
             case .floatingWindowsContainer(let container):
                 let windows = container.children.filterIsInstance(of: Window.self)
-                // todo make it parallel among different workspaces. Get rid of 'try await'
-                let cm = CancellationMode.cancellable
-                let rects = try await windows.mapConcurrentlyOnMain(cm) { try await $0.getAxRect(cm) } // Probably not idempotent
+                try checkCancellation(.cancellable)
+                guard !windows.isEmpty else { return }
+                // The frame is only needed to move a floating window between monitors.
+                let rects: [Rect?] = context.isOnlyVisibleWorkspace
+                    ? Array(repeating: nil, count: windows.count)
+                    : try await windows.mapConcurrentlyOnMain(.cancellable) { try await $0.getAxRect(.cancellable) }
                 for (window, windowRect) in zip(windows, rects) {
                     window.lastAppliedLayoutPhysicalRect = nil
                     window.lastAppliedLayoutVirtualRect = nil
@@ -68,9 +71,11 @@ extension TreeNode {
 private struct LayoutContext {
     let workspace: Workspace
     let resolvedGaps: ResolvedGaps
+    let isOnlyVisibleWorkspace: Bool
 
     @MainActor
-    init(_ workspace: Workspace) {
+    init(_ workspace: Workspace, isOnlyVisibleWorkspace: Bool) {
+        self.isOnlyVisibleWorkspace = isOnlyVisibleWorkspace
         self.workspace = workspace
         self.resolvedGaps = ResolvedGaps(gaps: config.gaps, monitor: workspace.workspaceMonitorInfo)
     }

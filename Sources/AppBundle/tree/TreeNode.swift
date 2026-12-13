@@ -18,7 +18,8 @@ open class TreeNode: Equatable, AeroAny {
     // - move-mouse command
     // - focus-follows-mouse
     var lastAppliedLayoutPhysicalRect: Rect? = nil // with real inner gaps
-    final var unboundStacktrace: String? = nil
+    private var unboundAt: (file: StaticString, line: UInt)?
+    private var unboundStacktrace: String?
     var isBound: Bool { parent != nil } // todo drop, once https://github.com/nikitabobko/AeroSpace/issues/1215 is fixed
 
     @MainActor
@@ -93,6 +94,7 @@ open class TreeNode: Equatable, AeroAny {
         }
         newParent._children.insert(self, at: index != INDEX_BIND_LAST ? index : newParent._children.count)
         _parent = newParent
+        unboundAt = nil
         unboundStacktrace = nil
         // todo consider disabling automatic mru propogation
         // 1. "floating windows" in FocusCommand break the MRU because of that :(
@@ -108,7 +110,6 @@ open class TreeNode: Equatable, AeroAny {
         let index = _parent._children.remove(element: self) ?? dieT("Can't find child in its parent")
         check(_parent._mruChildren.remove(self))
         self._parent = nil
-        unboundStacktrace = getStringStacktrace()
 
         return BindingData(parent: _parent, adaptiveWeight: adaptiveWeight, index: index)
     }
@@ -130,8 +131,14 @@ open class TreeNode: Equatable, AeroAny {
     }
 
     @discardableResult
-    func unbindFromParent() -> BindingData {
-        unbindIfBound() ?? dieT("\(self) is already unbound. The stacktrace where it was unbound:\n\(unboundStacktrace.prettyDescription)")
+    func unbindFromParent(file: StaticString = #fileID, line: UInt = #line) -> BindingData {
+        guard let binding = unbindIfBound() else {
+            let origin = unboundAt.map { "\($0.file):\($0.line)" } ?? "unknown"
+            die("\(self) is already unbound. Previous unbind at \(origin)\n\(unboundStacktrace ?? "")")
+        }
+        unboundAt = (file, line)
+        if isDebug { unboundStacktrace = getStringStacktrace() }
+        return binding
     }
 
     nonisolated public static func == (lhs: TreeNode, rhs: TreeNode) -> Bool {

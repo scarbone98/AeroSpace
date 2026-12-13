@@ -267,7 +267,7 @@ private func layoutWorkspaces() async throws {
     for monitor in monitors {
         let workspace = monitor.visibleWorkspace
         workspace.allLeafWindowsRecursive.forEach { ($0 as! MacWindow).unhideFromCorner() } // todo as!
-        try await workspace.layoutWorkspace()
+        try await workspace.layoutWorkspace(isOnlyVisibleWorkspace: monitors.count == 1)
     }
     for workspace in Workspace.all where !workspace.isVisible {
 

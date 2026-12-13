@@ -53,9 +53,14 @@ final class Workspace: TreeNode, NonLeafTreeNodeObject, Hashable, Comparable {
     }
 
     @MainActor static func forceAssignWorkspaces() {
+        guard !config.workspaceToMonitorForceAssignment.isEmpty else { return }
+        let monitors = globalSortedMonitorInfos
         for wsName in config.workspaceToMonitorForceAssignment.keys {
             let ws = Workspace.get(byName: wsName)
-            check(ws.forceAssignedMonitorInfo?.bindWorkspace(ws) != false)
+            guard let monitor = ws.forceAssignedMonitorInfo(in: monitors) else { continue }
+            let container = monitor.toMonitorOrRearrangeMonitors().getWorkspacesContainerOrCreate()
+            // Preserve the existing child order and MRU effects of reapplying the assignment.
+            ws.bind(to: container, adaptiveWeight: 1, index: INDEX_BIND_LAST)
         }
     }
 
