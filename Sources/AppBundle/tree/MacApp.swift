@@ -171,11 +171,24 @@ final class MacApp: AbstractApp {
 
     func setAxFrame(_ windowId: OpaqueWindowId, _ topLeft: Point?, _ size: CGSize?) {
         setFrameJobs.removeValue(forKey: windowId)?.cancel()
-        setFrameJobs[windowId] = withWindowAsync(windowId, .cancellable) { [axApp] window, job in
-            try disableAnimations(app: axApp.threadGuarded, job) {
-                try setFrame(window, topLeft, size, job)
+        guard let nativeWindowId = nativeWindowId(of: windowId) else { return }
+        setFrameJobs[windowId] = thread?.runInLoopAsync(job: RunLoopJob(.cancellable)) { [axApp, windows] job in
+            guard let axWindow = windows.threadGuarded[nativeWindowId] else { return }
+            if axThreadFrameCache().consumeInvalidation(nativeWindowId) {
+                axWindow.lastSetTopLeft = nil
+                axWindow.lastSetSize = nil
             }
-        }
+            let plan = planFrameWrite(
+                prevTopLeft: axWindow.lastSetTopLeft,
+                prevSize: axWindow.lastSetSize,
+                topLeft: topLeft,
+                size: size,
+            )
+            if plan == .skip { return }
+            try? disableAnimations(app: axApp.threadGuarded, job) {
+                try applyFramePlan(axWindow, plan, topLeft: topLeft, size: size, job)
+            }
+        } ?? .cancelled
     }
 
     func setAxFrameForTermination(_ windowId: OpaqueWindowId, _ topLeft: Point?, _ size: CGSize?) {
@@ -183,7 +196,7 @@ final class MacApp: AbstractApp {
         let semaphore = DispatchSemaphore(value: 0)
         let job = withWindowAsync(windowId, .nonCancellable) { [axApp] window, job in
             try? disableAnimations(app: axApp.threadGuarded, job) {
-                try setFrame(window, topLeft, size, job)
+                try setFrameUnchecked(window, topLeft, size, job)
             }
             semaphore.signal()
         }
@@ -222,6 +235,14 @@ final class MacApp: AbstractApp {
         } ?? .succ(false)
     }
 
+    func getAxRectAndWindowType(_ windowId: OpaqueWindowId, _ windowLevel: MacOsWindowLevel?, _ cm: CancellationMode) async throws -> (Rect?, ResOrTimeout<AxUiElementWindowType>) {
+        return try await withWindow(windowId, cm) { [nsApp, axApp, appId] window, _ in
+            let rect = AppBundle::getAxRect(window: window)
+            let wtype = window.getWindowType(axApp: axApp.threadGuarded, appId, nsApp.activationPolicy, windowLevel)
+            return (rect, wtype)
+        } ?? (nil, .succ(.window))
+    }
+
     func getAxUiElementWindowType(_ windowId: OpaqueWindowId, _ windowLevel: MacOsWindowLevel?, _ cm: CancellationMode) async throws -> ResOrTimeout<AxUiElementWindowType> {
         return try await withWindow(windowId, cm) { [nsApp, axApp, appId] window, job in
             window.getWindowType(axApp: axApp.threadGuarded, appId, nsApp.activationPolicy, windowLevel)
@@ -236,14 +257,18 @@ final class MacApp: AbstractApp {
 
     func setNativeFullscreen(_ windowId: OpaqueWindowId, _ value: Bool) {
         setFrameJobs.removeValue(forKey: windowId)?.cancel()
+        let nativeId = nativeWindowId(of: windowId)
         setFrameJobs[windowId] = withWindowAsync(windowId, .cancellable) { window, job in
+            if let nativeId { axThreadFrameCache().invalidate(nativeId) }
             window.set(Ax.isFullscreenAttr, value)
         }
     }
 
     func setNativeMinimized(_ windowId: OpaqueWindowId, _ value: Bool) {
         setFrameJobs.removeValue(forKey: windowId)?.cancel()
+        let nativeId = nativeWindowId(of: windowId)
         setFrameJobs[windowId] = withWindowAsync(windowId, .cancellable) { window, job in
+            if let nativeId { axThreadFrameCache().invalidate(nativeId) }
             window.set(Ax.minimizedAttr, value)
         }
     }
@@ -334,7 +359,7 @@ final class MacApp: AbstractApp {
         }
     }
 
-    @MainActor private func refreshAndGetAliveWindowIds(frontmostAppBundleId: String?) async throws -> ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]> {
+    @MainActor func refreshAndGetAliveWindowIds(frontmostAppBundleId: String?) async throws -> ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]> {
         if nsApp.isTerminated {
             await destroy()
             return .succ([:])
@@ -463,6 +488,8 @@ private final class AxWindow {
     let windowId: UInt32
     let ax: AXUIElement
     let fingerprint: AxNativeTabGroupFingerprint
+    var lastSetTopLeft: Point? = nil
+    var lastSetSize: CGSize? = nil
     // periphery:ignore
     private let axSubscriptions: [AxSubscription] // keep subscriptions in memory
 
@@ -531,7 +558,124 @@ private func getAxRect(window: AXUIElement) -> Rect? {
     return Rect(topLeftX: topLeftCorner.x, topLeftY: topLeftCorner.y, width: size.width, height: size.height)
 }
 
-private func setFrame(_ window: AXUIElement, _ topLeft: Point?, _ size: CGSize?, _ job: RunLoopJob) throws {
+final class AxThreadFrameCache {
+    private var lastSelfSetTime: [UInt32: CFAbsoluteTime] = [:]
+    private var invalidated: Set<UInt32> = []
+    private var cachedEuiFalseUntil: CFAbsoluteTime = 0
+
+    func recordSelfSet(_ windowId: UInt32) {
+        lastSelfSetTime[windowId] = CFAbsoluteTimeGetCurrent()
+        invalidated.remove(windowId)
+    }
+
+    func isRecentSelfSet(_ windowId: UInt32, within seconds: Double) -> Bool {
+        guard let ts = lastSelfSetTime[windowId] else { return false }
+        return (CFAbsoluteTimeGetCurrent() - ts) < seconds
+    }
+
+    func invalidate(_ windowId: UInt32) {
+        invalidated.insert(windowId)
+    }
+
+    func consumeInvalidation(_ windowId: UInt32) -> Bool {
+        invalidated.remove(windowId) != nil
+    }
+
+    func isEuiCachedFalse() -> Bool {
+        CFAbsoluteTimeGetCurrent() < cachedEuiFalseUntil
+    }
+
+    func cacheEuiFalse(for seconds: Double) {
+        cachedEuiFalseUntil = CFAbsoluteTimeGetCurrent() + seconds
+    }
+}
+
+private let axThreadFrameCacheKey = "aerospace.axThreadFrameCache"
+
+func axThreadFrameCache() -> AxThreadFrameCache {
+    let dict = Thread.current.threadDictionary
+    if let existing = dict[axThreadFrameCacheKey] as? AxThreadFrameCache {
+        return existing
+    }
+    let cache = AxThreadFrameCache()
+    dict[axThreadFrameCacheKey] = cache
+    return cache
+}
+
+enum FrameWritePlan: Equatable {
+    case skip
+    case sizeOnly(CGSize)
+    case posOnly(Point)
+    case sizeThenPos(CGSize, Point)
+    case posThenSize(Point, CGSize)
+    case sizePosSize(CGSize?, Point?)
+}
+
+func planFrameWrite(
+    prevTopLeft: Point?,
+    prevSize: CGSize?,
+    topLeft: Point?,
+    size: CGSize?,
+) -> FrameWritePlan {
+    let samePos = topLeft == nil || prevTopLeft.map {
+        abs($0.x - topLeft!.x) < 0.5 && abs($0.y - topLeft!.y) < 0.5
+    } == true
+    let sameSize = size == nil || prevSize.map {
+        abs($0.width - size!.width) < 0.5 && abs($0.height - size!.height) < 0.5
+    } == true
+
+    if samePos && sameSize { return .skip }
+    if samePos, let size { return .sizeOnly(size) }
+    if sameSize, let topLeft { return .posOnly(topLeft) }
+
+    if let topLeft, let size, let prevPos = prevTopLeft, let prevSize {
+        let overlapsX = topLeft.x < prevPos.x + prevSize.width && prevPos.x < topLeft.x + size.width
+        let overlapsY = topLeft.y < prevPos.y + prevSize.height && prevPos.y < topLeft.y + size.height
+        if overlapsX && overlapsY {
+            if size.width <= prevSize.width + 0.5 && size.height <= prevSize.height + 0.5 {
+                return .sizeThenPos(size, topLeft)
+            } else {
+                return .posThenSize(topLeft, size)
+            }
+        }
+    }
+
+    return .sizePosSize(size, topLeft)
+}
+
+private func applyFramePlan(
+    _ axWindow: AxWindow,
+    _ plan: FrameWritePlan,
+    topLeft: Point?,
+    size: CGSize?,
+    _ job: RunLoopJob,
+) throws {
+    let window = axWindow.ax
+    let cache = axThreadFrameCache()
+    switch plan {
+        case .skip:
+            return
+        case .sizeOnly(let s):
+            window.set(Ax.sizeAttr, s)
+        case .posOnly(let p):
+            window.set(Ax.topLeftCornerAttr, p)
+        case .sizeThenPos(let s, let p):
+            window.set(Ax.sizeAttr, s)
+            try job.checkCancellation()
+            window.set(Ax.topLeftCornerAttr, p)
+        case .posThenSize(let p, let s):
+            window.set(Ax.topLeftCornerAttr, p)
+            try job.checkCancellation()
+            window.set(Ax.sizeAttr, s)
+        case .sizePosSize(let s, let p):
+            try setFrameUnchecked(window, p, s, job)
+    }
+    if let topLeft { axWindow.lastSetTopLeft = topLeft }
+    if let size { axWindow.lastSetSize = size }
+    cache.recordSelfSet(axWindow.windowId)
+}
+
+private func setFrameUnchecked(_ window: AXUIElement, _ topLeft: Point?, _ size: CGSize?, _ job: RunLoopJob) throws {
     // Set size and then the position. The order is important https://github.com/nikitabobko/AeroSpace/issues/143
     //                                                        https://github.com/nikitabobko/AeroSpace/issues/335
     if let size { window.set(Ax.sizeAttr, size) }
@@ -545,7 +689,16 @@ private func setFrame(_ window: AXUIElement, _ topLeft: Point?, _ size: CGSize?,
 // References: https://github.com/koekeishiya/yabai/commit/3fe4c77b001e1a4f613c26f01ea68c0f09327f3a
 //             https://github.com/rxhanson/Rectangle/pull/285
 private func disableAnimations<T>(app: AXUIElement, _ job: RunLoopJob, _ body: () throws -> T) throws -> T {
-    let wasEnabled = app.getIndividual(Ax.enhancedUserInterfaceAttr).valueOrNil == true
+    let cache = axThreadFrameCache()
+    let wasEnabled: Bool
+    if cache.isEuiCachedFalse() {
+        wasEnabled = false
+    } else {
+        wasEnabled = app.getIndividual(Ax.enhancedUserInterfaceAttr).valueOrNil == true
+        if !wasEnabled {
+            cache.cacheEuiFalse(for: 5.0)
+        }
+    }
     if wasEnabled {
         app.set(Ax.enhancedUserInterfaceAttr, false)
     }

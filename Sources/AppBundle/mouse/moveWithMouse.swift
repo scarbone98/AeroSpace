@@ -8,6 +8,12 @@ func movedObs(_: AXObserver, ax: AXUIElement, notif: CFString, _: UnsafeMutableR
     let nativeWindowId = ax.containingNativeWindowId().valueOrNil
     let notif = notif as String
     let pid = axTaskLocalAppThreadToken.orDie().pid
+    if let nativeWindowId {
+        if !isLeftMouseButtonDown && axThreadFrameCache().isRecentSelfSet(nativeWindowId, within: 0.35) {
+            return
+        }
+        axThreadFrameCache().invalidate(nativeWindowId)
+    }
     Task.startUnstructured { @MainActor in
         guard let token: RunSessionGuard = .isServerEnabled else { return }
         guard let nativeWindowId,

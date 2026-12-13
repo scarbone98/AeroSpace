@@ -3,12 +3,19 @@ import Common
 
 @MainActor
 private var activeRefreshTask: Task<(), any Error>? = nil
+@MainActor
+private var debouncedRefreshTask: Task<(), any Error>? = nil
+@MainActor
+private var lastNativeFocusSyncTime: CFAbsoluteTime = 0
 
 @MainActor
 func scheduleCancellableCompleteRefreshSession(
     _ event: RefreshSessionEvent,
     optimisticallyPreLayoutWorkspaces: Bool = false,
+    fastPathPid: pid_t? = nil,
 ) {
+    debouncedRefreshTask?.cancel()
+    debouncedRefreshTask = nil
     activeRefreshTask?.cancel()
     let prev = activeRefreshTask
     activeRefreshTask = Task.startUnstructured { @MainActor in
@@ -18,7 +25,18 @@ func scheduleCancellableCompleteRefreshSession(
             event,
             assumeCancellable: true,
             optimisticallyPreLayoutWorkspaces: optimisticallyPreLayoutWorkspaces,
+            fastPathPid: fastPathPid,
         )
+    }
+}
+
+@MainActor
+private func scheduleDebouncedCompleteRefreshSession(_ event: RefreshSessionEvent) {
+    debouncedRefreshTask?.cancel()
+    debouncedRefreshTask = Task.startUnstructured { @MainActor in
+        try await Task.sleep(for: .milliseconds(300))
+        try checkCancellation(.cancellable)
+        scheduleCancellableCompleteRefreshSession(event)
     }
 }
 
@@ -28,15 +46,26 @@ func runHeavyCompleteRefreshSession(
     assumeCancellable: Bool,
     layoutWorkspaces shouldLayoutWorkspaces: Bool = true,
     optimisticallyPreLayoutWorkspaces: Bool = false,
+    fastPathPid: pid_t? = nil,
 ) async {
     let state = signposter.beginInterval(#function, "event: \(event) axTaskLocalAppThreadToken: \(axTaskLocalAppThreadToken?.idForDebug)")
     defer { signposter.endInterval(#function, state) }
     if !TrayMenuModel.shared.isEnabled { return }
     let res = await Result {
         try await $refreshSessionEvent.withValue(event) {
+            // Fast path for single-app window creation/destruction: tile/un-tile immediately
+            // before scanning all other ~30 running apps and normalizeLayoutReason().
+            if shouldLayoutWorkspaces, let fastPathPid, let app = MacApp.allAppsMap[fastPathPid] {
+                if try await refreshSingleAppFastPath(app) {
+                    normalizeContainers()
+                    try await layoutWorkspaces()
+                }
+            }
+
             let nativeFocused = try await getNativeFocusedWindow(.cancellable)
             if let nativeFocused { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
             updateFocusCache(nativeFocused)
+            lastNativeFocusSyncTime = CFAbsoluteTimeGetCurrent()
 
             if shouldLayoutWorkspaces && optimisticallyPreLayoutWorkspaces { try await layoutWorkspaces() }
 
@@ -58,6 +87,30 @@ func runHeavyCompleteRefreshSession(
 }
 
 @MainActor
+private func refreshSingleAppFastPath(_ app: MacApp) async throws -> Bool {
+    let frontmostBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    let refreshed = try await app.refreshAndGetAliveWindowIds(frontmostAppBundleId: frontmostBundleId)
+    guard case .succ(let aliveMap) = refreshed else { return false }
+
+    var changed = false
+    for window in MacWindow.allWindows where window.macApp === app {
+        if aliveMap[window.windowId] == nil {
+            window.lifeStatus = .dead
+            window.garbageCollect(skipClosedWindowsCache: false)
+            changed = true
+        }
+    }
+    for (windowId, lifeStatus) in aliveMap {
+        let wasKnown = MacWindow.allWindowsMap[windowId] != nil
+        if let window = try await MacWindow.getOrRegister(windowId: windowId, macApp: app) {
+            window.lifeStatus = lifeStatus
+            if !wasKnown { changed = true }
+        }
+    }
+    return changed
+}
+
+@MainActor
 func runLightSession<T>(
     _ event: RefreshSessionEvent,
     _: RunSessionGuard,
@@ -65,11 +118,21 @@ func runLightSession<T>(
 ) async throws -> T {
     let state = signposter.beginInterval(#function, "event: \(event) axTaskLocalAppThreadToken: \(axTaskLocalAppThreadToken?.idForDebug)")
     defer { signposter.endInterval(#function, state) }
+    debouncedRefreshTask?.cancel()
+    debouncedRefreshTask = nil
     activeRefreshTask?.cancel() // Give priority to runSession
     return try await $refreshSessionEvent.withValue(event) {
-        let nativeFocused = try await getNativeFocusedWindow(.cancellable)
-        if let nativeFocused { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
-        updateFocusCache(nativeFocused)
+        let now = CFAbsoluteTimeGetCurrent()
+        let canReuseRecentFocus = !isUnitTest
+            && (now - lastNativeFocusSyncTime) < 0.25
+            && globalFocus.windowOrNil != nil
+            && NSWorkspace.shared.frontmostApplication?.processIdentifier == globalFocus.windowOrNil?.app.pid
+        if !canReuseRecentFocus {
+            let nativeFocused = try await getNativeFocusedWindow(.cancellable)
+            if let nativeFocused { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
+            updateFocusCache(nativeFocused)
+            lastNativeFocusSyncTime = now
+        }
         let focusBefore = globalFocus.windowOrNil
 
         await refreshModel_nonCancellable()
@@ -84,7 +147,13 @@ func runLightSession<T>(
         if focusBefore != focusAfter {
             focusAfter?.nativeFocus() // syncFocusToMacOs
         }
-        if !event.isFocusFollowsMouse { scheduleCancellableCompleteRefreshSession(event) }
+        if !event.isFocusFollowsMouse {
+            if isUnitTest {
+                scheduleCancellableCompleteRefreshSession(event)
+            } else {
+                scheduleDebouncedCompleteRefreshSession(event)
+            }
+        }
         return result
     }
 }
@@ -140,11 +209,18 @@ private func refresh() async throws {
     Workspace.garbageCollectUnusedWorkspaces()
 }
 
-func refreshObs(_: AXObserver, _: AXUIElement, notif: CFString, _: UnsafeMutableRawPointer?) {
+func refreshObs(_: AXObserver, ax: AXUIElement, notif: CFString, _: UnsafeMutableRawPointer?) {
     let notif = notif as String
+    let pid = axTaskLocalAppThreadToken?.pid
+    if notif == kAXWindowDeminiaturizedNotification || notif == kAXWindowMiniaturizedNotification {
+        if let nativeWindowId = ax.containingNativeWindowId().valueOrNil {
+            axThreadFrameCache().invalidate(nativeWindowId)
+        }
+    }
+    let fastPid: pid_t? = (notif == kAXWindowCreatedNotification || notif == kAXUIElementDestroyedNotification) ? pid : nil
     Task.startUnstructured { @MainActor in
         if !TrayMenuModel.shared.isEnabled { return }
-        scheduleCancellableCompleteRefreshSession(.ax(notif))
+        scheduleCancellableCompleteRefreshSession(.ax(notif), fastPathPid: fastPid)
     }
 }
 

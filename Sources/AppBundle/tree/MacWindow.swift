@@ -4,6 +4,8 @@ import Common
 final class MacWindow: Window {
     let macApp: MacApp
     private var prevUnhiddenProportionalPositionInsideWorkspaceRect: Point?
+    private var lastHiddenCorner: OptimalHideCorner? = nil
+    private var lastHiddenMonitorVisibleRect: Rect? = nil
 
     @MainActor private init(
         _ id: OpaqueWindowId,
@@ -24,17 +26,17 @@ final class MacWindow: Window {
     @discardableResult
     static func getOrRegister(windowId: OpaqueWindowId, macApp: MacApp) async throws -> MacWindow? {
         if let existing = allWindowsMap[windowId] { return existing }
-        let rect = try await macApp.getAxRect(windowId, .cancellable)
-        let data = try await unbindAndGetBindingDataForNewWindow(
-            windowId,
-            macApp,
-            isStartup
-                ? (rect?.center.monitorApproximation ?? mainMonitorInfo).visibleWorkspace
-                : globalFocus.workspace,
-            window: nil,
-            .cancellable,
-        )
-        guard let data = data.valueOrNilIfTimeout else { return nil }
+        let windowLevel = try await macApp.getWindowLevel(windowId, .cancellable)
+        let (rect, windowType) = try await macApp.getAxRectAndWindowType(windowId, windowLevel, .cancellable)
+        guard let windowType = windowType.valueOrNilIfTimeout else { return nil }
+        let targetWorkspace = isStartup
+            ? (rect?.center.monitorApproximation ?? mainMonitorInfo).visibleWorkspace
+            : globalFocus.workspace
+        let data: BindingData = switch windowType {
+            case .popup: BindingData(parent: macosPopupWindowsContainer, adaptiveWeight: WEIGHT_AUTO, index: INDEX_BIND_LAST)
+            case .dialog: BindingData(parent: targetWorkspace.floatingWindowsContainer, adaptiveWeight: WEIGHT_AUTO, index: INDEX_BIND_LAST)
+            case .window: unbindAndGetBindingDataForNewTilingWindow(targetWorkspace, window: nil)
+        }
 
         // atomic synchronous section
         if let existing = allWindowsMap[windowId] { return existing }
@@ -139,6 +141,14 @@ final class MacWindow: Window {
     @MainActor
     func hideInCorner(_ corner: OptimalHideCorner) async throws {
         guard let nodeMonitorInfo else { return }
+        let curVisRect = nodeMonitorInfo.visibleRect
+        if isHiddenInCorner && lastHiddenCorner == corner,
+           let prevVisRect = lastHiddenMonitorVisibleRect,
+           prevVisRect.topLeftX == curVisRect.topLeftX && prevVisRect.topLeftY == curVisRect.topLeftY
+           && prevVisRect.width == curVisRect.width && prevVisRect.height == curVisRect.height
+        {
+            return
+        }
         // Don't accidentally override prevUnhiddenEmulationPosition in case of subsequent `hideInCorner` calls
         if !isHiddenInCorner {
             guard let windowRect = try await getAxRect(.cancellable) else { return }
@@ -169,12 +179,16 @@ final class MacWindow: Window {
                 let onePixelOffset = macApp.appId == .zoom ? .zero : Point(x: 1, y: 1)
                 p = nodeMonitorInfo.visibleRect.bottomRightCorner - onePixelOffset
         }
+        lastHiddenCorner = corner
+        lastHiddenMonitorVisibleRect = nodeMonitorInfo.visibleRect
         setAxFrame(p, nil)
     }
 
     @MainActor
     func unhideFromCorner() {
         guard let prevUnhiddenProportionalPositionInsideWorkspaceRect else { return }
+        lastHiddenCorner = nil
+        lastHiddenMonitorVisibleRect = nil
         guard let nodeWorkspace else { return } // hiding only makes sense for workspace windows
         guard let parent else { return }
 
